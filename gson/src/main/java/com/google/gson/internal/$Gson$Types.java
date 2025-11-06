@@ -307,12 +307,29 @@ public final class $Gson$Types {
    * @throws IllegalArgumentException if this type is not a collection.
    */
   public static Type getCollectionElementType(Type context, Class<?> contextRawType) {
-    Type collectionType = getSupertype(context, contextRawType, Collection.class);
+    try {
+      Type collectionType = getSupertype(context, contextRawType, Collection.class);
 
-    if (collectionType instanceof ParameterizedType) {
-      return ((ParameterizedType) collectionType).getActualTypeArguments()[0];
+      if (collectionType instanceof ParameterizedType) {
+        return ((ParameterizedType) collectionType).getActualTypeArguments()[0];
+      }
+      return Object.class;
+    } catch (Exception e) {
+      throw new IllegalArgumentException(
+          "Failed to resolve collection element type."
+              + "\n  Collection type: "
+              + typeToString(context)
+              + "\n  Raw type: "
+              + contextRawType
+              + "\n  Reason: "
+              + e.getClass().getSimpleName()
+              + ": "
+              + e.getMessage()
+              + "\n\nThis often indicates a malformed generic type or an issue with type variable"
+              + " resolution. Check that your collection type is properly parameterized and that all"
+              + " type variables have valid generic declarations.",
+          e);
     }
-    return Object.class;
   }
 
   /**
@@ -320,22 +337,91 @@ public final class $Gson$Types {
    * positions 0 and 1 respectively.
    */
   public static Type[] getMapKeyAndValueTypes(Type context, Class<?> contextRawType) {
-    /*
-     * Work around a problem with the declaration of java.util.Properties. That
-     * class should extend Hashtable<String, String>, but it's declared to
-     * extend Hashtable<Object, Object>.
-     */
-    if (context == Properties.class) {
-      return new Type[] { String.class, String.class }; // TODO: test subclasses of Properties!
+    try {
+      /*
+       * Work around a problem with the declaration of java.util.Properties. That
+       * class should extend Hashtable<String, String>, but it's declared to
+       * extend Hashtable<Object, Object>.
+       */
+      if (context == Properties.class) {
+        return new Type[] { String.class, String.class }; // TODO: test subclasses of Properties!
+      }
+
+      Type mapType = getSupertype(context, contextRawType, Map.class);
+      // TODO: strip wildcards?
+      if (mapType instanceof ParameterizedType) {
+        ParameterizedType mapParameterizedType = (ParameterizedType) mapType;
+        return mapParameterizedType.getActualTypeArguments();
+      }
+      return new Type[] { Object.class, Object.class };
+    } catch (Exception e) {
+      throw new IllegalArgumentException(
+          "Failed to resolve map key and value types."
+              + "\n  Map type: "
+              + typeToString(context)
+              + "\n  Raw type: "
+              + contextRawType
+              + "\n  Reason: "
+              + e.getClass().getSimpleName()
+              + ": "
+              + e.getMessage()
+              + "\n\nThis often indicates a malformed generic type or an issue with type variable"
+              + " resolution. Check that your map type is properly parameterized and that all"
+              + " type variables have valid generic declarations.",
+          e);
+    }
+  }
+
+  /**
+   * Creates a detailed exception message for type resolution failures.
+   */
+  private static IllegalArgumentException createTypeResolutionException(
+      Type context, Class<?> contextRawType, Type toResolve, TypeVariable<?> typeVariable, Exception cause) {
+
+    StringBuilder message = new StringBuilder("Failed to resolve type variable during type resolution.");
+    message.append("\n\nType resolution context:");
+    message.append("\n  Context type: ").append(typeToString(context));
+    message.append("\n  Context raw type: ").append(contextRawType);
+    message.append("\n  Type to resolve: ").append(typeToString(toResolve));
+
+    message.append("\n\nProblematic type variable:");
+    message.append("\n  Type variable: ").append(typeVariable);
+
+    try {
+      message.append("\n  Variable name: ").append(typeVariable.getName());
+    } catch (Exception e) {
+      message.append("\n  Variable name: <error accessing name: ").append(e.getMessage()).append(">");
     }
 
-    Type mapType = getSupertype(context, contextRawType, Map.class);
-    // TODO: strip wildcards?
-    if (mapType instanceof ParameterizedType) {
-      ParameterizedType mapParameterizedType = (ParameterizedType) mapType;
-      return mapParameterizedType.getActualTypeArguments();
+    try {
+      GenericDeclaration decl = typeVariable.getGenericDeclaration();
+      message.append("\n  Declared by: ").append(decl != null ? decl.toString() : "<null>");
+    } catch (Exception e) {
+      message.append("\n  Declared by: <error accessing declaration: ").append(e.getMessage()).append(">");
     }
-    return new Type[] { Object.class, Object.class };
+
+    try {
+      Type[] bounds = typeVariable.getBounds();
+      message.append("\n  Bounds: ").append(Arrays.toString(bounds));
+    } catch (Exception e) {
+      message.append("\n  Bounds: <error accessing bounds: ").append(e.getMessage()).append(">");
+    }
+
+    message.append("\n\nUnderlying error: ").append(cause.getClass().getSimpleName());
+    if (cause.getMessage() != null) {
+      message.append(": ").append(cause.getMessage());
+    }
+
+    message.append("\n\nThis typically indicates:");
+    message.append("\n  1. A malformed or synthetic TypeVariable with null fields");
+    message.append("\n  2. An improperly constructed generic type at runtime");
+    message.append("\n  3. A class file corruption or bytecode manipulation issue");
+    message.append("\n\nPlease check:");
+    message.append("\n  - That your generic types are properly declared");
+    message.append("\n  - That you're not using reflection incorrectly to create types");
+    message.append("\n  - That your class files are not corrupted");
+
+    return new IllegalArgumentException(message.toString(), cause);
   }
 
   public static Type resolve(Type context, Class<?> contextRawType, Type toResolve) {
@@ -350,14 +436,26 @@ public final class $Gson$Types {
     while (true) {
       if (toResolve instanceof TypeVariable) {
         TypeVariable<?> typeVariable = (TypeVariable<?>) toResolve;
-        Type previouslyResolved = visitedTypeVariables.get(typeVariable);
+        Type previouslyResolved;
+        try {
+          previouslyResolved = visitedTypeVariables.get(typeVariable);
+        } catch (NullPointerException e) {
+          // TypeVariable.hashCode() or equals() failed, likely due to null GenericDeclaration
+          throw createTypeResolutionException(
+              context, contextRawType, toResolve, typeVariable, e);
+        }
         if (previouslyResolved != null) {
           // cannot reduce due to infinite recursion
           return (previouslyResolved == Void.TYPE) ? toResolve : previouslyResolved;
         }
 
         // Insert a placeholder to mark the fact that we are in the process of resolving this type
-        visitedTypeVariables.put(typeVariable, Void.TYPE);
+        try {
+          visitedTypeVariables.put(typeVariable, Void.TYPE);
+        } catch (NullPointerException e) {
+          throw createTypeResolutionException(
+              context, contextRawType, toResolve, typeVariable, e);
+        }
         if (resolving == null) {
           resolving = typeVariable;
         }
@@ -387,26 +485,44 @@ public final class $Gson$Types {
 
       } else if (toResolve instanceof ParameterizedType) {
         ParameterizedType original = (ParameterizedType) toResolve;
-        Type ownerType = original.getOwnerType();
-        Type newOwnerType = resolve(context, contextRawType, ownerType, visitedTypeVariables);
-        boolean changed = !equal(newOwnerType, ownerType);
+        try {
+          Type ownerType = original.getOwnerType();
+          Type newOwnerType = resolve(context, contextRawType, ownerType, visitedTypeVariables);
+          boolean changed = !equal(newOwnerType, ownerType);
 
-        Type[] args = original.getActualTypeArguments();
-        for (int t = 0, length = args.length; t < length; t++) {
-          Type resolvedTypeArgument = resolve(context, contextRawType, args[t], visitedTypeVariables);
-          if (!equal(resolvedTypeArgument, args[t])) {
-            if (!changed) {
-              args = args.clone();
-              changed = true;
+          Type[] args = original.getActualTypeArguments();
+          for (int t = 0, length = args.length; t < length; t++) {
+            Type resolvedTypeArgument = resolve(context, contextRawType, args[t], visitedTypeVariables);
+            if (!equal(resolvedTypeArgument, args[t])) {
+              if (!changed) {
+                args = args.clone();
+                changed = true;
+              }
+              args[t] = resolvedTypeArgument;
             }
-            args[t] = resolvedTypeArgument;
           }
-        }
 
-        toResolve = changed
-            ? newParameterizedTypeWithOwner(newOwnerType, original.getRawType(), args)
-            : original;
-        break;
+          toResolve = changed
+              ? newParameterizedTypeWithOwner(newOwnerType, original.getRawType(), args)
+              : original;
+          break;
+        } catch (NullPointerException e) {
+          throw new IllegalArgumentException(
+              "Failed to resolve parameterized type."
+                  + "\n  Context type: "
+                  + typeToString(context)
+                  + "\n  Context raw type: "
+                  + contextRawType
+                  + "\n  Parameterized type: "
+                  + typeToString(original)
+                  + "\n  Raw type: "
+                  + original.getRawType()
+                  + "\n  Type arguments: "
+                  + Arrays.toString(original.getActualTypeArguments())
+                  + "\n  Reason: "
+                  + e.getMessage(),
+              e);
+        }
 
       } else if (toResolve instanceof WildcardType) {
         WildcardType original = (WildcardType) toResolve;
@@ -435,7 +551,11 @@ public final class $Gson$Types {
     }
     // ensure that any in-process resolution gets updated with the final result
     if (resolving != null) {
-      visitedTypeVariables.put(resolving, toResolve);
+      try {
+        visitedTypeVariables.put(resolving, toResolve);
+      } catch (NullPointerException e) {
+        throw createTypeResolutionException(context, contextRawType, toResolve, resolving, e);
+      }
     }
     return toResolve;
   }
